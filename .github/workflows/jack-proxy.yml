@@ -1,0 +1,52 @@
+
+name: Jack API Cache
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: jack-api-cache
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-cache:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Fetch Jack API
+        env:
+          JACK_API_KEY: ${{ secrets.JACK_API_KEY }}
+        run: |
+          curl --location \
+            --fail-with-body \
+            --show-error \
+            --retry 3 \
+            --max-time 60 \
+            'https://jack.com/api/Affiliate/GetAffiliateUsers?startDate=2026-12-01%2012%3A00&endDate=2027-01-01%2023%3A00' \
+            --header "X-Api-Key: $JACK_API_KEY" \
+            --output data.json
+
+          # Validate that the response is valid JSON
+          jq empty data.json
+
+      - name: Update cached response
+        run: |
+          if git diff --quiet -- data.json; then
+            echo "No changes in API response."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add data.json
+          git commit -m "Update Jack API cache"
+          git push
