@@ -25,53 +25,121 @@ jobs:
         env:
           JACK_API_KEY: ${{ secrets.JACK_API_KEY }}
         run: |
+          set -e
+
           echo "Starting Jack API fetch."
+
           if [ -z "$JACK_API_KEY" ]; then
             echo "::error::JACK_API_KEY is missing or empty."
             exit 1
           fi
+
           echo "API key is configured; value will not be printed."
 
-          if response_info=$(curl --location \
+          curl_exit=0
+
+          response_info=$(curl --location \
             --silent \
             --show-error \
             --retry 3 \
             --max-time 60 \
+            --dump-header response-headers.txt \
             'https://jack.com/api/Affiliate/GetAffiliateUsers?startDate=2026-12-01%2012%3A00&endDate=2027-01-01%2023%3A00' \
             --header "X-Api-Key: $JACK_API_KEY" \
-            --output data.json \
-            --write-out '%{http_code} %{content_type} %{size_download}'); then
-            echo "API request completed (HTTP status, content type, response bytes): $response_info"
-          else
-            curl_exit=$?
-            echo "::error::API request failed before receiving a complete response (curl exit $curl_exit)."
+            --output response-body.tmp \
+            --write-out '%{http_code} %{content_type} %{size_download}') || curl_exit=$?
+
+          if [ "$curl_exit" -ne 0 ]; then
+            echo "::error::Curl failed with exit code $curl_exit."
             exit "$curl_exit"
           fi
 
-          http_status=${response_info%% *}
+          http_status=$(echo "$response_info" | awk '{print $1}')
+          content_type=$(echo "$response_info" | awk '{print $2}')
+          response_size=$(echo "$response_info" | awk '{print $3}')
+
+          echo "HTTP status: $http_status"
+          echo "Content-Type: $content_type"
+          echo "Response size: $response_size bytes"
+
+          echo ""
+          echo "Checking response headers..."
+
+          server=$(grep -i '^server:' response-headers.txt | tail -1 | tr -d '\r' || true)
+          cf_ray=$(grep -i '^cf-ray:' response-headers.txt | tail -1 | tr -d '\r' || true)
+          cf_mitigated=$(grep -i '^cf-mitigated:' response-headers.txt | tail -1 | tr -d '\r' || true)
+
+          echo "Server: ${server:-Not present}"
+          echo "CF-Ray: ${cf_ray:-Not present}"
+          echo "CF-Mitigated: ${cf_mitigated:-Not present}"
+
+          cloudflare_detected=false
+
+          if echo "$server" | grep -qi cloudflare; then
+            cloudflare_detected=true
+          fi
+
+          if [ -n "$cf_ray" ] || [ -n "$cf_mitigated" ]; then
+            cloudflare_detected=true
+          fi
+
+          if grep -qiE 'cloudflare|cf-chl-|challenge-platform|attention required|checking your browser' response-body.tmp; then
+            cloudflare_detected=true
+          fi
+
+          echo ""
+
+          if [ "$cloudflare_detected" = true ]; then
+            echo "::warning::Cloudflare indicators detected in the response."
+          else
+            echo "No explicit Cloudflare indicators detected."
+          fi
+
           if [ "$http_status" -lt 200 ] || [ "$http_status" -ge 300 ]; then
-            echo "::error::Jack API returned HTTP $http_status. Response body was not printed."
+            if [ "$cloudflare_detected" = true ]; then
+              echo "::error::Request blocked or challenged by Cloudflare (HTTP $http_status)."
+            else
+              echo "::error::Jack API returned HTTP $http_status. Cloudflare was not confirmed."
+            fi
+
+            rm -f response-body.tmp response-headers.txt
             exit 1
           fi
 
+          echo ""
           echo "Validating API response as JSON."
-          jq empty data.json
+
+          if ! jq empty response-body.tmp; then
+            echo "::error::API returned HTTP success but response is not valid JSON."
+            rm -f response-body.tmp response-headers.txt
+            exit 1
+          fi
+
+          mv response-body.tmp data.json
+          rm -f response-headers.txt
+
           echo "API response is valid JSON."
 
       - name: Update cached response
         run: |
           echo "Staging fetched data.json to check for changes."
+
           git add data.json
+
           if git diff --cached --quiet -- data.json; then
             echo "No changes in API response; skipping commit and push."
             exit 0
           fi
 
           echo "API response changed; preparing cache commit."
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git commit -m "Update Jack API cache"
+
           echo "Pushing cache update to the current branch."
+
           git push
+
           echo "Cache update pushed successfully."
