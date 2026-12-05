@@ -25,28 +25,53 @@ jobs:
         env:
           JACK_API_KEY: ${{ secrets.JACK_API_KEY }}
         run: |
-          curl --location \
-            --fail-with-body \
+          echo "Starting Jack API fetch."
+          if [ -z "$JACK_API_KEY" ]; then
+            echo "::error::JACK_API_KEY is missing or empty."
+            exit 1
+          fi
+          echo "API key is configured; value will not be printed."
+
+          if response_info=$(curl --location \
+            --silent \
             --show-error \
             --retry 3 \
             --max-time 60 \
             'https://jack.com/api/Affiliate/GetAffiliateUsers?startDate=2026-12-01%2012%3A00&endDate=2027-01-01%2023%3A00' \
             --header "X-Api-Key: $JACK_API_KEY" \
-            --output data.json
+            --output data.json \
+            --write-out '%{http_code} %{content_type} %{size_download}'); then
+            echo "API request completed (HTTP status, content type, response bytes): $response_info"
+          else
+            curl_exit=$?
+            echo "::error::API request failed before receiving a complete response (curl exit $curl_exit)."
+            exit "$curl_exit"
+          fi
 
-          # Validate that the response is valid JSON
+          http_status=${response_info%% *}
+          if [ "$http_status" -lt 200 ] || [ "$http_status" -ge 300 ]; then
+            echo "::error::Jack API returned HTTP $http_status. Response body was not printed."
+            exit 1
+          fi
+
+          echo "Validating API response as JSON."
           jq empty data.json
+          echo "API response is valid JSON."
 
       - name: Update cached response
         run: |
+          echo "Checking whether data.json changed."
           if git diff --quiet -- data.json; then
-            echo "No changes in API response."
+            echo "No changes in API response; skipping commit and push."
             exit 0
           fi
 
+          echo "API response changed; preparing cache commit."
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
           git add data.json
           git commit -m "Update Jack API cache"
+          echo "Pushing cache update to the current branch."
           git push
+          echo "Cache update pushed successfully."
